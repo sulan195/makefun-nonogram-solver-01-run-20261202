@@ -453,17 +453,20 @@ function lineSolve(puzzle, grid, budget, initRowDirty, initColDirty) {
 // than 1 cell per 1000 work units. Productive probing (44x43 practice puzzle: every sweep yields
 // 6.8+ cells/1000 units, accelerating mid-probe) runs to natural termination; barren probing
 // (60x67 practice puzzle: sweeps yielding 5, 1, 1 cells for ~22k units each) is cut as soon as
-// the 30% minimum spend is passed, so DFS keeps a real budget. Hard backstop at 95% guarantees
-// DFS at least 5% even if probing stays productive to the end.
+// the 30% minimum spend is passed, so DFS keeps a real budget. Yield is now evaluated ROLLING
+// mid-sweep (two consecutive barren ~4k-unit windows past the floor cut the sweep) instead of
+// only at sweep end, where one sweep could burn 22–45k units first. Hard backstop is 95%,
+// lowered to 80% for side>50 so DFS keeps at least 20% on the largest puzzles.
 function probe(puzzle, grid, budget, skipInit) {
   const W = puzzle.width;
   const H = puzzle.height;
   const N = W * H;
+  const side = W > H ? W : H;
 
-  // Yield cap: probe stops after a barren sweep once the 30% minimum spend is passed; the 95%
+  // Yield cap: probe stops after a barren sweep once the 30% minimum spend is passed; the 80%/95%
   // hard backstop only binds when probing stays productive. Cap hits set capped=true, not exhausted.
   const probeFloor = Math.floor(budget * 0.30);
-  const probeCap = budget > 0 ? Math.floor(budget * 0.95) : 0;
+  const probeCap = budget > 0 ? Math.floor(budget * (side > 50 ? 0.80 : 0.95)) : 0;
   let probeSpent = 0;
 
   // Number of decided cells in the grid (UNKNOWN = 0), used to measure each sweep's yield.
@@ -505,6 +508,10 @@ function probe(puzzle, grid, budget, skipInit) {
     moved = false;
     const sweepSpent0 = probeSpent;
     const sweepDecided0 = decidedCount();
+    // Rolling-yield state: yield is sampled every ~4k work units inside the sweep.
+    let lastCheckSpent = sweepSpent0;
+    let lastCheckDecided = sweepDecided0;
+    let barrenWindows = 0;
 
     // Order candidate unknown cells by (row unknowns + col unknowns) ascending, tie-breaking by index.
     rowUnknowns.fill(0);
@@ -530,6 +537,27 @@ function probe(puzzle, grid, budget, skipInit) {
     });
 
     for (let ci = 0; ci < candidates.length; ci++) {
+      // Rolling yield evaluation: once past the floor, sample the sweep's yield
+      // every ~4k work units. Two consecutive barren windows (<1 decided cell
+      // per 1000 units) cut the sweep here instead of letting it burn 22–45k
+      // units to the sweep-end check. Productive sweeps (6.8+/1000 on i005)
+      // never trip this: a 4k window there decides ~27+ cells.
+      if (probeSpent > probeFloor && probeSpent - lastCheckSpent >= 4000) {
+        const windowWork = probeSpent - lastCheckSpent;
+        const windowDecided = decidedCount();
+        const windowYield = windowDecided - lastCheckDecided;
+        lastCheckSpent = probeSpent;
+        lastCheckDecided = windowDecided;
+        if (windowYield * 1000 < windowWork) {
+          barrenWindows++;
+          if (barrenWindows >= 2) {
+            return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
+          }
+        } else {
+          barrenWindows = 0;
+        }
+      }
+
       const idx = candidates[ci];
       if (grid[idx] !== UNKNOWN) continue;
 
@@ -561,6 +589,13 @@ function probe(puzzle, grid, budget, skipInit) {
         return { status: 'solved', work: probeSpent, exhausted: false, capped: false, gains: null };
       }
       if (resE.exhausted) {
+        // resF contradiction proves this cell must be EMPTY even though the EMPTY
+        // trial ran out of budget: keep that deduction instead of dropping it
+        // (both panels pointed at this early return; verified against the code —
+        // the fBad branch below is never reached on this path without this fix).
+        if (resF.status === 'contradiction') {
+          grid.set(trialEmpty);
+        }
         return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
       }
 
@@ -755,9 +790,21 @@ function enumeratePlacements(line, clue) {
   return placements;
 }
 
+// Exact byte equality of two same-length line buffers (cache key for branchLine).
+function lineEquals(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // Select an unsettled row or column with the fewest placements in [2, 64] (rows before cols, lowest index).
 // Charges 1 work unit per countPlacements DP scan and 1 work unit for enumeratePlacements, aborting on exhaustion.
-function branchLine(puzzle, grid, bud) {
+// Placement counts are cached per line (exact line-content key) in the searchPuzzle-owned
+// cache: a line whose cells did not change since the last DFS node reuses its count for
+// 0 work units, so the full H+W scan per node collapses to only the lines the last
+// branch + propagation actually touched.
+function branchLine(puzzle, grid, bud, cache) {
   const W = puzzle.width;
   const H = puzzle.height;
   if (brRowBuf.length !== W) brRowBuf = new Int8Array(W);
@@ -776,9 +823,18 @@ function branchLine(puzzle, grid, bud) {
       if (v === UNKNOWN) hasUnknown = true;
     }
     if (!hasUnknown) continue;
-    if (bud.remaining <= 0) return { aborted: true };
-    const c = countPlacements(brRowBuf, puzzle.rows[y], BRANCH_CAP);
-    bud.remaining -= 1;
+    let c;
+    const cached = cache !== null && cache !== undefined ? cache.rows[y] : null;
+    if (cached !== null && cached !== undefined && lineEquals(brRowBuf, cached.line)) {
+      c = cached.count;
+    } else {
+      if (bud.remaining <= 0) return { aborted: true };
+      c = countPlacements(brRowBuf, puzzle.rows[y], BRANCH_CAP);
+      bud.remaining -= 1;
+      if (cache !== null && cache !== undefined) {
+        cache.rows[y] = { line: brRowBuf.slice(), count: c };
+      }
+    }
     if (c >= 2 && c <= BRANCH_CAP && c < bestCount) {
       bestCount = c;
       bestIsRow = true;
@@ -796,9 +852,18 @@ function branchLine(puzzle, grid, bud) {
         if (v === UNKNOWN) hasUnknown = true;
       }
       if (!hasUnknown) continue;
-      if (bud.remaining <= 0) return { aborted: true };
-      const c = countPlacements(brColBuf, puzzle.cols[x], BRANCH_CAP);
-      bud.remaining -= 1;
+      let c;
+      const cached = cache !== null && cache !== undefined ? cache.cols[x] : null;
+      if (cached !== null && cached !== undefined && lineEquals(brColBuf, cached.line)) {
+        c = cached.count;
+      } else {
+        if (bud.remaining <= 0) return { aborted: true };
+        c = countPlacements(brColBuf, puzzle.cols[x], BRANCH_CAP);
+        bud.remaining -= 1;
+        if (cache !== null && cache !== undefined) {
+          cache.cols[x] = { line: brColBuf.slice(), count: c };
+        }
+      }
       if (c >= 2 && c <= BRANCH_CAP && c < bestCount) {
         bestCount = c;
         bestIsRow = false;
@@ -844,6 +909,19 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
   const bud = { remaining: budget };
   let out = false;
   let solution = null;
+  // Freshest probe gains for fallback cell branching (refreshed by in-search
+  // lookahead at top nodes); start with the root probe's gains.
+  let curGains = gains;
+  // Total work pool for in-search bounded probing across this puzzle's DFS.
+  // At most four 1500-unit probes per puzzle; each draws from the shared budget.
+  let lookPool = 6000;
+  // Per-line placement-count cache for branchLine (one entry per row/col; exact
+  // line-content key). Lives for this puzzle's whole DFS so unchanged lines
+  // are never re-scanned with DP twice.
+  const branchCache = {
+    rows: new Array(H).fill(null),
+    cols: new Array(W).fill(null),
+  };
 
   function settle(grid, rDirty, cDirty) {
     const res = lineSolve(puzzle, grid, bud.remaining, rDirty, cDirty);
@@ -852,7 +930,7 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
     return res.status;
   }
 
-  function visit(grid, rDirty, cDirty) {
+  function visit(grid, rDirty, cDirty, d) {
     if (out || solution !== null) return;
     if (bud.remaining <= 0) {
       out = true;
@@ -866,7 +944,32 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
       return;
     }
 
-    const br = branchLine(puzzle, grid, bud);
+    // Level-2 lookahead at top DFS nodes (depth 1–2 only; the root already had
+    // a full probe): a bounded singleton probe on this node's grid. It can
+    // solve the node, prove it contradictory (backtrack), or — the usual case
+    // on 60–70 puzzles — apply a few extra deductions and refresh the gains
+    // the fallback cell branching uses. Bounded by the shared lookahead pool,
+    // so it can never starve the search itself.
+    if (d >= 1 && d <= 2 && lookPool > 0 && bud.remaining >= 10000) {
+      const lb = lookPool < 1500 ? lookPool : 1500;
+      const lr = probe(puzzle, grid, lb, true);
+      lookPool -= lr.work;
+      if (lr.status === 'solved') {
+        solution = grid;
+        return;
+      }
+      if (lr.status === 'contradiction') return;
+      if (lr.gains !== null) curGains = lr.gains;
+      // The lookahead grid may not be propagation-closed when capped: re-settle.
+      const status2 = settle(grid, null, null);
+      if (status2 === 'contradiction' || out) return;
+      if (status2 === 'solved') {
+        solution = grid;
+        return;
+      }
+    }
+
+    const br = branchLine(puzzle, grid, bud, branchCache);
     if (br.aborted || bud.remaining <= 0) {
       out = true;
       return;
@@ -910,7 +1013,7 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
               nextC[x] = 1;
             }
           }
-          visit(child, nextR, nextC);
+          visit(child, nextR, nextC, d + 1);
         } else {
           for (let y = 0; y < H; y++) {
             const cur = grid[y * W + index];
@@ -932,7 +1035,7 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
               nextR[y] = 1;
             }
           }
-          visit(child, nextR, nextC);
+          visit(child, nextR, nextC, d + 1);
         }
 
         if (solution !== null || out) return;
@@ -942,8 +1045,8 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
 
     // Fallback cell branching: prefer unknown cell maximizing min(gainF, gainE), then (gainF + gainE), then lowest index.
     let pickCell = -1;
-    if (gains !== null) {
-      const { gainF, gainE } = gains;
+    if (curGains !== null) {
+      const { gainF, gainE } = curGains;
       const N = W * H;
       let bestMin = -1;
       let bestSum = -1;
@@ -1009,12 +1112,12 @@ function searchPuzzle(puzzle, startGrid, budget, gains) {
       const nextC = new Uint8Array(W);
       nextR[py] = 1;
       nextC[px] = 1;
-      visit(child, nextR, nextC);
+      visit(child, nextR, nextC, d + 1);
       if (solution !== null || out) return;
     }
   }
 
-  visit(startGrid, null, null);
+  visit(startGrid, null, null, 0);
   return { solution, left: bud.remaining };
 }
 
@@ -1099,7 +1202,24 @@ function main() {
       // Ignore unreadable directory entries.
     }
   }
-  ids.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // Process smallest puzzles first (deterministic: cell area ascending, then id),
+  // so the global 500k cap serves solvable puzzles before the largest ones can
+  // consume it. Outputs are written per id, so order never changes any result;
+  // it only changes which puzzles get budget when the cap binds.
+  const areas = new Map();
+  for (const id of ids) {
+    try {
+      const d = parseDimensions(readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8'));
+      areas.set(id, d === null ? Infinity : d.width * d.height);
+    } catch {
+      areas.set(id, Infinity);
+    }
+  }
+  ids.sort((a, b) => {
+    const aa = areas.get(a);
+    const bb = areas.get(b);
+    return aa !== bb ? aa - bb : (a < b ? -1 : a > b ? 1 : 0);
+  });
 
   // Deterministic per-set budget of 500,000 work units to bound worst-case wall time, with a 2,000-unit per-puzzle floor.
   const TOTAL_WORK_BUDGET = 500000;
