@@ -106,19 +106,21 @@ function parseClueLine(line) {
 }
 
 function parsePuzzle(text) {
-  const lines = text.split(/\r?\n/);
-  while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
-    lines.pop();
-  }
-  if (lines.length === 0) {
+  if (text.trim() === '') {
     throw new Error('Empty puzzle file');
   }
+  const lines = text.split(/\r?\n/);
   const dims = parseDimensions(lines[0]);
   if (dims === null) {
     throw new Error('Invalid puzzle header');
   }
   const { width, height } = dims;
-  if (lines.length < 1 + height + width) {
+  const required = 1 + height + width;
+  // Trim trailing blank lines only beyond the required header + row/column clue lines.
+  while (lines.length > required && lines[lines.length - 1].trim() === '') {
+    lines.pop();
+  }
+  if (lines.length < required) {
     throw new Error('Insufficient clue lines');
   }
   const rows = new Array(height);
@@ -445,19 +447,48 @@ function lineSolve(puzzle, grid, budget, initRowDirty, initColDirty) {
   };
 }
 
-// Singleton/agreement probing used at the search root before DFS.
-function probe(puzzle, grid, budget) {
+// Singleton/agreement probing at the search root, yield-capped so DFS is never starved by
+// barren sweeps, while recording per-cell propagation gains (gainF, gainE) for fallback branching.
+// Cap policy (measured on the practice set, Dec 2026): a sweep is BARREN when it decides fewer
+// than 1 cell per 1000 work units. Productive probing (44x43 practice puzzle: every sweep yields
+// 6.8+ cells/1000 units, accelerating mid-probe) runs to natural termination; barren probing
+// (60x67 practice puzzle: sweeps yielding 5, 1, 1 cells for ~22k units each) is cut as soon as
+// the 30% minimum spend is passed, so DFS keeps a real budget. Hard backstop at 95% guarantees
+// DFS at least 5% even if probing stays productive to the end.
+function probe(puzzle, grid, budget, skipInit) {
   const W = puzzle.width;
   const H = puzzle.height;
   const N = W * H;
-  let remaining = budget;
-  let work = 0;
 
-  const init = lineSolve(puzzle, grid, remaining);
-  remaining -= init.work;
-  work += init.work;
-  if (init.status !== 'stuck' || init.exhausted) {
-    return { status: init.status, work, exhausted: init.exhausted };
+  // Yield cap: probe stops after a barren sweep once the 30% minimum spend is passed; the 95%
+  // hard backstop only binds when probing stays productive. Cap hits set capped=true, not exhausted.
+  const probeFloor = Math.floor(budget * 0.30);
+  const probeCap = budget > 0 ? Math.floor(budget * 0.95) : 0;
+  let probeSpent = 0;
+
+  // Number of decided cells in the grid (UNKNOWN = 0), used to measure each sweep's yield.
+  function decidedCount() {
+    let d = 0;
+    for (let i = 0; i < N; i++) if (grid[i] !== UNKNOWN) d++;
+    return d;
+  }
+
+  // Gain arrays (-1 = cell not probed with both trials completing as 'stuck').
+  const gainF = new Int32Array(N);
+  const gainE = new Int32Array(N);
+  gainF.fill(-1);
+  gainE.fill(-1);
+  const gains = { gainF, gainE };
+
+  if (!skipInit) {
+    const init = lineSolve(puzzle, grid, probeCap - probeSpent);
+    probeSpent += init.work;
+    if (init.exhausted) {
+      return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
+    }
+    if (init.status !== 'stuck') {
+      return { status: init.status, work: probeSpent, exhausted: false, capped: false, gains: null };
+    }
   }
 
   const trialFilled = new Int8Array(N);
@@ -466,11 +497,40 @@ function probe(puzzle, grid, budget) {
   const singleColDirty = new Uint8Array(W);
   const mergeRowDirty = new Uint8Array(H);
   const mergeColDirty = new Uint8Array(W);
+  const rowUnknowns = new Int32Array(H);
+  const colUnknowns = new Int32Array(W);
 
   let moved = true;
   while (moved) {
     moved = false;
-    for (let idx = 0; idx < N; idx++) {
+    const sweepSpent0 = probeSpent;
+    const sweepDecided0 = decidedCount();
+
+    // Order candidate unknown cells by (row unknowns + col unknowns) ascending, tie-breaking by index.
+    rowUnknowns.fill(0);
+    colUnknowns.fill(0);
+    const candidates = [];
+    for (let y = 0; y < H; y++) {
+      const base = y * W;
+      for (let x = 0; x < W; x++) {
+        const idx = base + x;
+        if (grid[idx] === UNKNOWN) {
+          rowUnknowns[y]++;
+          colUnknowns[x]++;
+          candidates.push(idx);
+        }
+      }
+    }
+    candidates.sort((a, b) => {
+      const ay = (a / W) | 0;
+      const by = (b / W) | 0;
+      const sa = rowUnknowns[ay] + colUnknowns[a - ay * W];
+      const sb = rowUnknowns[by] + colUnknowns[b - by * W];
+      return sa !== sb ? sa - sb : a - b;
+    });
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const idx = candidates[ci];
       if (grid[idx] !== UNKNOWN) continue;
 
       const y = (idx / W) | 0;
@@ -482,37 +542,32 @@ function probe(puzzle, grid, budget) {
 
       trialFilled.set(grid);
       trialFilled[idx] = FILLED;
-      const resF = lineSolve(puzzle, trialFilled, remaining, singleRowDirty, singleColDirty);
-      remaining -= resF.work;
-      work += resF.work;
+      const resF = lineSolve(puzzle, trialFilled, probeCap - probeSpent, singleRowDirty, singleColDirty);
+      probeSpent += resF.work;
       if (resF.status === 'solved') {
         grid.set(trialFilled);
-        return { status: 'solved', work, exhausted: false };
+        return { status: 'solved', work: probeSpent, exhausted: false, capped: false, gains: null };
       }
       if (resF.exhausted) {
-        return { status: 'stuck', work, exhausted: true };
+        return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
       }
 
       trialEmpty.set(grid);
       trialEmpty[idx] = EMPTY;
-      const resE = lineSolve(puzzle, trialEmpty, remaining, singleRowDirty, singleColDirty);
-      remaining -= resE.work;
-      work += resE.work;
+      const resE = lineSolve(puzzle, trialEmpty, probeCap - probeSpent, singleRowDirty, singleColDirty);
+      probeSpent += resE.work;
       if (resE.status === 'solved') {
         grid.set(trialEmpty);
-        return { status: 'solved', work, exhausted: false };
+        return { status: 'solved', work: probeSpent, exhausted: false, capped: false, gains: null };
       }
       if (resE.exhausted) {
-        if (resF.status === 'contradiction') {
-          grid.set(trialEmpty);
-        }
-        return { status: 'stuck', work, exhausted: true };
+        return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
       }
 
       const fBad = resF.status === 'contradiction';
       const eBad = resE.status === 'contradiction';
       if (fBad && eBad) {
-        return { status: 'contradiction', work, exhausted: false };
+        return { status: 'contradiction', work: probeSpent, exhausted: false, capped: false, gains: null };
       }
       if (fBad) {
         grid.set(trialEmpty);
@@ -525,13 +580,19 @@ function probe(puzzle, grid, budget) {
         continue;
       }
 
+      // Both trials completed with status 'stuck': record propagation gains and merge agreed cells in one pass.
+      let gf = 0;
+      let ge = 0;
       mergeRowDirty.fill(0);
       mergeColDirty.fill(0);
       let anyEqual = false;
       for (let k = 0; k < N; k++) {
         if (grid[k] === UNKNOWN) {
           const vf = trialFilled[k];
-          if (vf !== UNKNOWN && vf === trialEmpty[k]) {
+          const ve = trialEmpty[k];
+          if (vf !== UNKNOWN) gf++;
+          if (ve !== UNKNOWN) ge++;
+          if (vf !== UNKNOWN && vf === ve) {
             grid[k] = vf;
             const ry = (k / W) | 0;
             mergeRowDirty[ry] = 1;
@@ -540,20 +601,35 @@ function probe(puzzle, grid, budget) {
           }
         }
       }
+      gainF[idx] = gf;
+      gainE[idx] = ge;
 
       if (anyEqual) {
         moved = true;
-        const resM = lineSolve(puzzle, grid, remaining, mergeRowDirty, mergeColDirty);
-        remaining -= resM.work;
-        work += resM.work;
-        if (resM.status !== 'stuck' || resM.exhausted) {
-          return { status: resM.status, work, exhausted: resM.exhausted };
+        const resM = lineSolve(puzzle, grid, probeCap - probeSpent, mergeRowDirty, mergeColDirty);
+        probeSpent += resM.work;
+        if (resM.exhausted) {
+          return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
         }
+        if (resM.status !== 'stuck') {
+          return { status: resM.status, work: probeSpent, exhausted: false, capped: false, gains: null };
+        }
+      }
+    }
+
+    // Yield cutoff: stop probing after a barren sweep (under 1 decided cell per 1000 work
+    // units) once the 30% minimum spend is passed. A sweep that moved nothing ends probing
+    // naturally below (moved stays false); this only cuts sweeps that moved a little.
+    if (moved && probeSpent > probeFloor) {
+      const sweepWork = probeSpent - sweepSpent0;
+      const sweepYield = decidedCount() - sweepDecided0;
+      if (sweepWork > 0 && sweepYield * 1000 < sweepWork) {
+        return { status: 'stuck', work: probeSpent, exhausted: false, capped: true, gains };
       }
     }
   }
 
-  return { status: 'stuck', work, exhausted: false };
+  return { status: 'stuck', work: probeSpent, exhausted: false, capped: false, gains };
 }
 
 // Count valid placements of clue in line, capped at cap + 1.
@@ -680,7 +756,8 @@ function enumeratePlacements(line, clue) {
 }
 
 // Select an unsettled row or column with the fewest placements in [2, 64] (rows before cols, lowest index).
-function branchLine(puzzle, grid) {
+// Charges 1 work unit per countPlacements DP scan and 1 work unit for enumeratePlacements, aborting on exhaustion.
+function branchLine(puzzle, grid, bud) {
   const W = puzzle.width;
   const H = puzzle.height;
   if (brRowBuf.length !== W) brRowBuf = new Int8Array(W);
@@ -699,7 +776,9 @@ function branchLine(puzzle, grid) {
       if (v === UNKNOWN) hasUnknown = true;
     }
     if (!hasUnknown) continue;
+    if (bud.remaining <= 0) return { aborted: true };
     const c = countPlacements(brRowBuf, puzzle.rows[y], BRANCH_CAP);
+    bud.remaining -= 1;
     if (c >= 2 && c <= BRANCH_CAP && c < bestCount) {
       bestCount = c;
       bestIsRow = true;
@@ -717,7 +796,9 @@ function branchLine(puzzle, grid) {
         if (v === UNKNOWN) hasUnknown = true;
       }
       if (!hasUnknown) continue;
+      if (bud.remaining <= 0) return { aborted: true };
       const c = countPlacements(brColBuf, puzzle.cols[x], BRANCH_CAP);
+      bud.remaining -= 1;
       if (c >= 2 && c <= BRANCH_CAP && c < bestCount) {
         bestCount = c;
         bestIsRow = false;
@@ -727,44 +808,53 @@ function branchLine(puzzle, grid) {
     }
   }
 
-  if (bestIndex === -1) return null;
+  if (bestIndex === -1) return { aborted: false, branch: null };
+
+  if (bud.remaining <= 0) return { aborted: true };
+  bud.remaining -= 1;
 
   if (bestIsRow) {
     const base = bestIndex * W;
     for (let x = 0; x < W; x++) brRowBuf[x] = grid[base + x];
     return {
-      isRow: true,
-      index: bestIndex,
-      placements: enumeratePlacements(brRowBuf, puzzle.rows[bestIndex]),
+      aborted: false,
+      branch: {
+        isRow: true,
+        index: bestIndex,
+        placements: enumeratePlacements(brRowBuf, puzzle.rows[bestIndex]),
+      },
     };
   }
 
   for (let y = 0; y < H; y++) brColBuf[y] = grid[y * W + bestIndex];
   return {
-    isRow: false,
-    index: bestIndex,
-    placements: enumeratePlacements(brColBuf, puzzle.cols[bestIndex]),
+    aborted: false,
+    branch: {
+      isRow: false,
+      index: bestIndex,
+      placements: enumeratePlacements(brColBuf, puzzle.cols[bestIndex]),
+    },
   };
 }
 
-// Depth-first search using placement branching first and fallback cell branching, without internal probing.
-function searchPuzzle(puzzle, startGrid, budget) {
+// Depth-first search using placement branching first and probe-gain-guided fallback cell branching.
+function searchPuzzle(puzzle, startGrid, budget, gains) {
   const W = puzzle.width;
   const H = puzzle.height;
-  let remaining = budget;
+  const bud = { remaining: budget };
   let out = false;
   let solution = null;
 
   function settle(grid, rDirty, cDirty) {
-    const res = lineSolve(puzzle, grid, remaining, rDirty, cDirty);
-    remaining -= res.work;
+    const res = lineSolve(puzzle, grid, bud.remaining, rDirty, cDirty);
+    bud.remaining -= res.work;
     if (res.exhausted) out = true;
     return res.status;
   }
 
   function visit(grid, rDirty, cDirty) {
     if (out || solution !== null) return;
-    if (remaining <= 0) {
+    if (bud.remaining <= 0) {
       out = true;
       return;
     }
@@ -776,7 +866,13 @@ function searchPuzzle(puzzle, startGrid, budget) {
       return;
     }
 
-    const branch = branchLine(puzzle, grid);
+    const br = branchLine(puzzle, grid, bud);
+    if (br.aborted || bud.remaining <= 0) {
+      out = true;
+      return;
+    }
+
+    const branch = br.branch;
     if (branch !== null) {
       const { isRow, index, placements } = branch;
       const clue = isRow ? puzzle.rows[index] : puzzle.cols[index];
@@ -844,38 +940,61 @@ function searchPuzzle(puzzle, startGrid, budget) {
       return;
     }
 
-    // Fallback: first unknown cell in the row or column with the fewest unknown cells.
-    let bestUnknowns = (W > H ? W : H) + 1;
+    // Fallback cell branching: prefer unknown cell maximizing min(gainF, gainE), then (gainF + gainE), then lowest index.
     let pickCell = -1;
-
-    for (let y = 0; y < H; y++) {
-      const base = y * W;
-      let count = 0;
-      let firstX = -1;
-      for (let x = 0; x < W; x++) {
-        if (grid[base + x] === UNKNOWN) {
-          if (firstX === -1) firstX = x;
-          count++;
+    if (gains !== null) {
+      const { gainF, gainE } = gains;
+      const N = W * H;
+      let bestMin = -1;
+      let bestSum = -1;
+      for (let i = 0; i < N; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const gf = gainF[i];
+        const ge = gainE[i];
+        if (gf < 0 || ge < 0) continue;
+        const mn = gf < ge ? gf : ge;
+        const sm = gf + ge;
+        if (mn > bestMin || (mn === bestMin && sm > bestSum)) {
+          bestMin = mn;
+          bestSum = sm;
+          pickCell = i;
         }
-      }
-      if (count >= 1 && count < bestUnknowns) {
-        bestUnknowns = count;
-        pickCell = base + firstX;
       }
     }
 
-    for (let x = 0; x < W; x++) {
-      let count = 0;
-      let firstY = -1;
+    // If no unknown cell has recorded probe gains, fall back to first unknown cell in the most constrained row/col.
+    if (pickCell === -1) {
+      let bestUnknowns = (W > H ? W : H) + 1;
+
       for (let y = 0; y < H; y++) {
-        if (grid[y * W + x] === UNKNOWN) {
-          if (firstY === -1) firstY = y;
-          count++;
+        const base = y * W;
+        let count = 0;
+        let firstX = -1;
+        for (let x = 0; x < W; x++) {
+          if (grid[base + x] === UNKNOWN) {
+            if (firstX === -1) firstX = x;
+            count++;
+          }
+        }
+        if (count >= 1 && count < bestUnknowns) {
+          bestUnknowns = count;
+          pickCell = base + firstX;
         }
       }
-      if (count >= 1 && count < bestUnknowns) {
-        bestUnknowns = count;
-        pickCell = firstY * W + x;
+
+      for (let x = 0; x < W; x++) {
+        let count = 0;
+        let firstY = -1;
+        for (let y = 0; y < H; y++) {
+          if (grid[y * W + x] === UNKNOWN) {
+            if (firstY === -1) firstY = y;
+            count++;
+          }
+        }
+        if (count >= 1 && count < bestUnknowns) {
+          bestUnknowns = count;
+          pickCell = firstY * W + x;
+        }
       }
     }
 
@@ -896,32 +1015,51 @@ function searchPuzzle(puzzle, startGrid, budget) {
   }
 
   visit(startGrid, null, null);
-  return solution;
+  return { solution, left: bud.remaining };
 }
 
-function solvePuzzle(puzzle) {
+function baseBudget(side) {
+  return side <= 30 ? 40000 : side <= 50 ? 80000 : 100000;
+}
+
+function solvePuzzle(puzzle, budgetCap) {
   const W = puzzle.width;
   const H = puzzle.height;
   const side = W > H ? W : H;
-  let remaining = side <= 30 ? 40000 : side <= 50 ? 80000 : 100000;
+  const base = baseBudget(side);
+  const initialBudget = budgetCap !== undefined && budgetCap < base ? budgetCap : base;
 
   const grid = new Int8Array(W * H);
+  if (initialBudget <= 0) {
+    return { grid, work: 0 };
+  }
+
+  let remaining = initialBudget;
+  let spent = 0;
 
   const r1 = lineSolve(puzzle, grid, remaining);
   remaining -= r1.work;
-  if (r1.status === 'solved') return grid;
-  if (r1.status === 'contradiction') return new Int8Array(W * H);
-  if (r1.exhausted || remaining <= 0) return grid;
+  spent += r1.work;
+  if (r1.status === 'solved') return { grid, work: spent };
+  if (r1.status === 'contradiction') return { grid: new Int8Array(W * H), work: spent };
+  if (r1.exhausted || remaining <= 0) return { grid, work: spent };
 
   const afterLineSolve = grid.slice();
-  const r2 = probe(puzzle, grid, remaining);
+  const r2 = probe(puzzle, grid, remaining, true);
   remaining -= r2.work;
-  if (r2.status === 'solved') return grid;
-  if (r2.status === 'contradiction') return afterLineSolve;
-  if (r2.exhausted || remaining <= 0) return grid;
+  spent += r2.work;
+  if (r2.status === 'solved') return { grid, work: spent };
+  if (r2.status === 'contradiction') return { grid: afterLineSolve, work: spent };
+  if (r2.exhausted || remaining <= 0) return { grid, work: spent };
 
-  const found = searchPuzzle(puzzle, grid.slice(), remaining);
-  return found !== null ? found : grid;
+  // Continue to DFS even when r2.capped is true: a capped probe stopped on a barren sweep
+  // (or the 95% backstop), so the remaining budget is DFS's to spend.
+  const dfs = searchPuzzle(puzzle, grid.slice(), remaining, r2.gains);
+  spent += remaining - dfs.left;
+  return {
+    grid: dfs.solution !== null ? dfs.solution : grid,
+    work: spent,
+  };
 }
 
 function gridText(grid, width, height) {
@@ -963,6 +1101,10 @@ function main() {
   }
   ids.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
+  // Deterministic per-set budget of 500,000 work units to bound worst-case wall time, with a 2,000-unit per-puzzle floor.
+  const TOTAL_WORK_BUDGET = 500000;
+  let globalRemaining = TOTAL_WORK_BUDGET;
+
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i];
     const puzzlePath = join(inputDir, id, 'puzzle.txt');
@@ -977,8 +1119,11 @@ function main() {
       raw = readFileSync(puzzlePath, 'utf8');
       dims = parseDimensions(raw);
       const puzzle = parsePuzzle(raw);
-      const grid = solvePuzzle(puzzle);
-      output = gridText(grid, puzzle.width, puzzle.height);
+      const side = puzzle.width > puzzle.height ? puzzle.width : puzzle.height;
+      const cap = Math.min(baseBudget(side), Math.max(globalRemaining, 2000));
+      const res = solvePuzzle(puzzle, cap);
+      globalRemaining -= res.work;
+      output = gridText(res.grid, puzzle.width, puzzle.height);
     } catch {
       if (dims !== null) {
         output = gridText(new Int8Array(dims.width * dims.height), dims.width, dims.height);
